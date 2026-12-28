@@ -20,6 +20,7 @@ Patch5: 0006-Qubes-decoration-title-colors.patch
 Patch6: 0007-Colors-overhaul.patch
 Patch7: 0008-Fail-safe-when-displaying-colors.patch
 Patch8: 0009-Keep-state-files-only-when-SaveOnExit-is-true.patch
+Patch9: 0010-Fix-use-after-free-in-Alt-Tab-window-cycling.patch
 
 BuildRequires:  make
 BuildRequires:  gcc-c++
