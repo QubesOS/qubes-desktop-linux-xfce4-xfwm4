@@ -1,0 +1,242 @@
+From 39c76c53390f44b75415e148a847bfe64059b511 Mon Sep 17 00:00:00 2001
+From: faycalbaklouti <133955468+faycalbaklouti@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 10:03:38 +0000
+Subject: [PATCH] Keep VM window frames on screen
+
+A VM can ask for a position above the monitor and a size larger than
+the workarea in one request. xfwm4 only checks that a small part of the
+window stays on screen. The colored frame and the title bar end up
+outside the screen, and the window content covers the whole workarea.
+
+A large minimum size in WM_NORMAL_HINTS pushes the frame past the
+workarea too. So does mapping a window that is too large in one
+dimension only: the automatic maximize needs both dimensions, and
+xfwm4 refuses it when the minimum size is too large.
+
+Fit a VM window in the workarea of the monitor it ends up on, so the
+whole frame stays visible.
+xfwm4 fits the window each time it sets the size. That covers mapping,
+a move or resize by the VM, a size hint change, a monitor change,
+leaving fullscreen, unshading and a resize by the user. The fit runs
+after xfwm4 applies the minimum size, so the minimum size can't undo it.
+A fullscreen VM window fills one monitor whatever its minimum size is.
+xfwm4 also fits the geometry it restores on unmaximize and on leaving
+fullscreen. A size hint change that the fit undoes doesn't redraw the
+frame.
+Nothing changes for dom0 windows, for windows that already fit or for
+moves made by the user.
+---
+ src/client.c     | 108 ++++++++++++++++++++++++++++++++++++++++++++++++++++-
+ src/client.h     |   6 +++
+ src/moveresize.c |  13 ++++--
+ 3 files changed, 122 insertions(+), 5 deletions(-)
+
+diff --git a/src/client.c b/src/client.c
+index e05e64c..34f76ab 100644
+--- a/src/client.c
++++ b/src/client.c
+@@ -847,10 +847,59 @@ clientSendConfigureNotify (Client *c)
+     myDisplayErrorTrapPopIgnored (display_info);
+ }
+ 
++/*
++ * Shrink a size the client asked for to the workarea of the monitor
++ * clientConstrainPos() is going to keep the window on. Shrinking moves the
++ * center of the frame up and left, which can select another monitor: look
++ * again. Each monitor shrinks the window at most once, so one pass per
++ * monitor is enough. A fullscreen window is exactly one monitor already.
++ */
++void
++clientFitWorkarea (Client *c, gint *width, gint *height)
++{
++    ScreenInfo *screen_info;
++    GdkRectangle rect, full;
++    gint max_width, max_height, i;
++
++    if (FLAG_TEST (c->flags, CLIENT_FLAG_FULLSCREEN))
++    {
++        *width = c->width;
++        *height = c->height;
++        return;
++    }
++
++    screen_info = c->screen_info;
++    for (i = myScreenGetNumMonitors (screen_info); i > 0; i--)
++    {
++        gint64 fw = (gint64) frameExtentWidth (c) + *width - c->width;
++        gint64 fh = FLAG_TEST (c->flags, CLIENT_FLAG_SHADED)
++                    ? frameExtentHeight (c)
++                    : (gint64) frameExtentHeight (c) + *height - c->height;
++        myScreenFindMonitorAtPoint (screen_info,
++                                    frameExtentX (c) + (gint) (fw / 2),
++                                    frameExtentY (c) + (gint) (fh / 2),
++                                    &rect);
++        if (!myScreenMaxSpaceForGeometry (screen_info, &rect, &full))
++        {
++            return;
++        }
++        geometryMaxSpace (screen_info, &full);
++
++        max_width = MAX (1, full.width - MAX (0, frameExtentLeft (c) + frameExtentRight (c)));
++        max_height = MAX (1, full.height - MAX (0, frameExtentTop (c) + frameExtentBottom (c)));
++        if ((*width <= max_width) && (*height <= max_height))
++        {
++            return;
++        }
++        *width = MIN (*width, max_width);
++        *height = MIN (*height, max_height);
++    }
++}
++
+ void
+ clientConfigure (Client *c, XWindowChanges * wc, unsigned long mask, unsigned short flags)
+ {
+-    int px, py, pwidth, pheight;
++    int px, py, pwidth, pheight, pwidth_checked, pheight_checked;
+     gboolean win_moved, win_resized;
+ 
+     g_return_if_fail (c != NULL);
+@@ -930,11 +979,43 @@ clientConfigure (Client *c, XWindowChanges * wc, unsigned long mask, unsigned sh
+     }
+     mask &= ~(CWStackMode | CWSibling);
+ 
++    /*
++       Whatever sets the size, a VM window stays inside its monitor: the
++       minimum size must not push the frame out of the workarea. Moves by
++       the user don't change the size and are left alone.
++     */
++    if (VM_CONSTRAINED_WINDOW (c) && ((mask & (CWWidth | CWHeight)) || (flags & CFG_REQUEST)))
++    {
++        pwidth_checked = c->width;
++        pheight_checked = c->height;
++        clientFitWorkarea (c, &c->width, &c->height);
++        if (c->width != pwidth_checked)
++        {
++            mask |= CWWidth;
++        }
++        if (c->height != pheight_checked)
++        {
++            mask |= CWHeight;
++        }
++
++        /*
++           The position follows the size: unshading or leaving fullscreen
++           must not leave the frame on another monitor either. The user
++           (interactive resize) places the window themselves.
++         */
++        if ((mask & (CWWidth | CWHeight))
++            && !FLAG_TEST (c->xfwm_flags, XFWM_FLAG_MOVING_RESIZING))
++        {
++            clientConstrainPos (c, TRUE);
++            mask |= CWX | CWY;
++        }
++    }
++
+     /* Keep control over what the application does. */
+     if (((flags & (CFG_CONSTRAINED | CFG_REQUEST)) == (CFG_CONSTRAINED | CFG_REQUEST))
+          && CONSTRAINED_WINDOW (c))
+     {
+-        clientConstrainPos (c, flags & CFG_KEEP_VISIBLE);
++        clientConstrainPos (c, (flags & CFG_KEEP_VISIBLE) || VM_CONSTRAINED_WINDOW (c));
+ 
+         if (c->x != px)
+         {
+@@ -1414,6 +1495,11 @@ clientGetWMNormalHints (Client *c, gboolean update)
+ 
+     if (update)
+     {
++        if (VM_CONSTRAINED_WINDOW (c))
++        {
++            /* A minimum size the fit undoes is no change: don't redraw and notify for it */
++            clientFitWorkarea (c, &wc.width, &wc.height);
++        }
+         if ((c->width != wc.width) || (c->height != wc.height))
+         {
+             if (FLAG_TEST (c->flags, CLIENT_FLAG_MAXIMIZED))
+@@ -1980,6 +2066,24 @@ clientFrame (DisplayInfo *display_info, Window w, gboolean recapture)
+         }
+     }
+ 
++    if (VM_CONSTRAINED_WINDOW (c))
++    {
++        /*
++           A VM must not map a window larger than its monitor, nor get one
++           back from the saved geometry. Fit the decorated frame: the
++           maximized and fullscreen states have no borders.
++         */
++        unsigned long state = c->flags & (CLIENT_FLAG_MAXIMIZED | CLIENT_FLAG_FULLSCREEN);
++
++        FLAG_UNSET (c->flags, state);
++        clientFitWorkarea (c, &c->width, &c->height);
++        clientConstrainPos (c, TRUE);
++        FLAG_SET (c->flags, state);
++
++        /* Reparenting must not show the client at the size it asked for */
++        XResizeWindow (display_info->dpy, c->window, c->width, c->height);
++    }
++
+     /*
+        Initialize "old" fields once the position is ensured, to avoid
+        initially maximized or fullscreen windows being placed offscreen
+diff --git a/src/client.h b/src/client.h
+index 7f2195a..85b0752 100644
+--- a/src/client.h
++++ b/src/client.h
+@@ -192,6 +192,9 @@
+ #define CONSTRAINED_WINDOW(c)           ((c->win_layer > WIN_LAYER_DESKTOP) && \
+                                         !(c->type & (WINDOW_DESKTOP | WINDOW_DOCK)))
+ 
++#define VM_CONSTRAINED_WINDOW(c)        (CONSTRAINED_WINDOW (c) && \
++                                        ((c)->qubes_label_color != QUBES_LABEL_DOM0))
++
+ #define WINDOW_TYPE_DIALOG              (WINDOW_DIALOG | \
+                                          WINDOW_MODAL_DIALOG)
+ #define WINDOW_TYPE_DONT_PLACE          (WINDOW_DESKTOP | \
+@@ -383,6 +386,9 @@ void                     clientAdjustCoordGravity               (Client *,
+                                                                  XWindowChanges *,
+                                                                  unsigned long *);
+ void                     clientSendConfigureNotify              (Client *);
++void                     clientFitWorkarea                      (Client *,
++                                                                 gint *,
++                                                                 gint *);
+ void                     clientConfigure                        (Client *,
+                                                                  XWindowChanges *,
+                                                                  unsigned long,
+diff --git a/src/moveresize.c b/src/moveresize.c
+index d1e45fa..1b547c1 100644
+--- a/src/moveresize.c
++++ b/src/moveresize.c
+@@ -131,7 +131,9 @@ clientCheckSize (Client * c, int size, int base, int min, int max, int incr, gbo
+         }
+     }
+ 
+-    if (c->size->flags & PMinSize)
++    /* A fullscreen VM window is one monitor: its minimum size can't grow it */
++    if ((c->size->flags & PMinSize)
++        && !(FLAG_TEST (c->flags, CLIENT_FLAG_FULLSCREEN) && VM_CONSTRAINED_WINDOW (c)))
+     {
+         if (size_return < min)
+         {
+@@ -1612,12 +1614,17 @@ clientResizeEventFilter (XfwmEvent *event, gpointer data)
+         clientConstrainRatio (c, passdata->handle);
+ 
+         c->width = clientCheckWidth (c, c->width, FALSE);
++        c->height = clientCheckHeight (c, c->height, FALSE);
++        if (VM_CONSTRAINED_WINDOW (c))
++        {
++            /* Fit before anchoring: a minimum size must not shift the dragged edge */
++            clientFitWorkarea (c, &c->width, &c->height);
++        }
++
+         if (move_left)
+         {
+             c->x = right_edge - c->width;
+         }
+-
+-        c->height = clientCheckHeight (c, c->height, FALSE);
+         if (move_top && !FLAG_TEST (c->flags, CLIENT_FLAG_SHADED))
+         {
+             c->y =  bottom_edge - c->height;
+-- 
+2.43.0
+
