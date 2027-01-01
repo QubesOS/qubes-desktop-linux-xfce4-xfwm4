@@ -1,0 +1,185 @@
+From 6d1f644ed0c5f0639a59906bbe785ee978ba7bec Mon Sep 17 00:00:00 2001
+From: faycalbaklouti <133955468+faycalbaklouti@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 11:22:09 +0000
+Subject: [PATCH] Fix use-after-free when a client goes away during a grab
+
+The move, resize and titlebar button loops keep a Client pointer in
+their filter data and only noticed UnmapNotify.  A window that is
+destroyed without a prior unmap (for instance a shaded one), or that
+goes away while the release filter waits for the button, is freed by the
+main handler and the next event in the same batch reads the stale
+Client.
+
+Treat DestroyNotify like UnmapNotify, handle it in
+clientButtonReleaseFilter too, and make every filter return before it
+touches the Client once client_gone is set.  The titlebar button filter
+now passes the event on, so the main handler unframes the client.
+clientButtonPress stops after the loop in the same case instead of
+reading c->button_status.
+---
+ src/client.c     | 28 +++++++++++++++++++++++-----
+ src/client.h     |  2 ++
+ src/moveresize.c | 26 ++++++++++++++++++++++++--
+ 3 files changed, 49 insertions(+), 7 deletions(-)
+
+diff --git a/src/client.c b/src/client.c
+index e05e64c..1118a08 100644
+--- a/src/client.c
++++ b/src/client.c
+@@ -104,6 +104,7 @@ struct _ButtonPressData
+ {
+     int b;
+     Client *c;
++    gboolean client_gone;
+ };
+ 
+ /* struct holding details to sort by when moving window to monitor */
+@@ -4238,6 +4239,14 @@ clientUpdateAllCursor (ScreenInfo *screen_info)
+     }
+ }
+ 
++gboolean
++clientIsWindowGoneEvent (Client *c, XfwmEvent *event)
++{
++    return ((event->meta.xevent->type == UnmapNotify ||
++             event->meta.xevent->type == DestroyNotify) &&
++            (event->meta.window == c->window));
++}
++
+ static eventFilterStatus
+ clientButtonPressEventFilter (XfwmEvent *event, gpointer data)
+ {
+@@ -4250,6 +4259,11 @@ clientButtonPressEventFilter (XfwmEvent *event, gpointer data)
+     gboolean pressed;
+ 
+     passdata = (ButtonPressData *) data;
++    if (passdata->client_gone)
++    {
++        return EVENT_FILTER_CONTINUE;
++    }
++
+     c = passdata->c;
+     b = passdata->b;
+ 
+@@ -4289,15 +4303,13 @@ clientButtonPressEventFilter (XfwmEvent *event, gpointer data)
+             }
+             break;
+         case XFWM_EVENT_XEVENT:
+-            if ((event->meta.xevent->type == UnmapNotify) && (event->meta.window == c->window))
++            status = EVENT_FILTER_CONTINUE;
++            if (clientIsWindowGoneEvent (c, event))
+             {
+                 pressed = FALSE;
++                passdata->client_gone = TRUE;
+                 c->button_status[b] = BUTTON_STATE_NORMAL;
+             }
+-            else
+-            {
+-                status = EVENT_FILTER_CONTINUE;
+-            }
+             break;
+         default:
+             break;
+@@ -4352,6 +4364,7 @@ clientButtonPress (Client *c, Window w, XfwmEventButton *event)
+ 
+     passdata.c = c;
+     passdata.b = b;
++    passdata.client_gone = FALSE;
+ 
+     c->button_status[b] = BUTTON_STATE_PRESSED;
+     frameQueueDraw (c, FALSE);
+@@ -4367,6 +4380,11 @@ clientButtonPress (Client *c, Window w, XfwmEventButton *event)
+                         display_info->dpy, myDisplayGetCurrentTime (display_info));
+     myDisplayErrorTrapPopIgnored (display_info);
+ 
++    if (passdata.client_gone)
++    {
++        return;
++    }
++
+     if (c->button_status[b] == BUTTON_STATE_PRESSED)
+     {
+         /*
+diff --git a/src/client.h b/src/client.h
+index 7f2195a..743cae7 100644
+--- a/src/client.h
++++ b/src/client.h
+@@ -495,6 +495,8 @@ void                     clientUpdateAllCursor                  (ScreenInfo *);
+ void                     clientScreenResize                     (ScreenInfo *,
+                                                                  gboolean,
+                                                                  gboolean);
++gboolean                 clientIsWindowGoneEvent                (Client *,
++                                                                 XfwmEvent *);
+ void                     clientButtonPress                      (Client *,
+                                                                  Window,
+                                                                  XfwmEventButton *);
+diff --git a/src/moveresize.c b/src/moveresize.c
+index d1e45fa..317a69d 100644
+--- a/src/moveresize.c
++++ b/src/moveresize.c
+@@ -623,11 +623,23 @@ clientButtonReleaseFilter (XfwmEvent *event, gpointer data)
+     ScreenInfo *screen_info;
+     Client *c;
+ 
++    if (passdata->client_gone)
++    {
++        return EVENT_FILTER_CONTINUE;
++    }
++
+     c = passdata->c;
+     screen_info = c->screen_info;
+ 
+     TRACE ("client \"%s\" (0x%lx)", c->name, c->window);
+ 
++    if (clientIsWindowGoneEvent (c, event))
++    {
++        passdata->client_gone = TRUE;
++        gtk_main_quit ();
++        return EVENT_FILTER_CONTINUE;
++    }
++
+     if ((event->meta.type == XFWM_EVENT_BUTTON && !event->button.pressed &&
+         (passdata->button == AnyButton || passdata->button == event->button.button)) ||
+         (event->meta.type == XFWM_EVENT_KEY && event->key.pressed &&
+@@ -882,6 +894,11 @@ clientMoveEventFilter (XfwmEvent *event, gpointer data)
+ 
+     TRACE ("entering");
+ 
++    if (passdata->client_gone)
++    {
++        return EVENT_FILTER_CONTINUE;
++    }
++
+     c = passdata->c;
+     prev_x=c->x;
+     prev_y=c->y;
+@@ -1106,7 +1123,7 @@ clientMoveEventFilter (XfwmEvent *event, gpointer data)
+             passdata->configure_flags = NO_CFG_FLAG;
+         }
+     }
+-    else if ((event->meta.xevent->type == UnmapNotify) && (event->meta.window == c->window))
++    else if (clientIsWindowGoneEvent (c, event))
+     {
+         moving = FALSE;
+         status = EVENT_FILTER_CONTINUE;
+@@ -1389,6 +1406,11 @@ clientResizeEventFilter (XfwmEvent *event, gpointer data)
+     TRACE ("entering");
+ 
+     passdata = (MoveResizeData *) data;
++    if (passdata->client_gone)
++    {
++        return EVENT_FILTER_CONTINUE;
++    }
++
+     c = passdata->c;
+     screen_info = c->screen_info;
+     display_info = screen_info->display_info;
+@@ -1650,7 +1672,7 @@ clientResizeEventFilter (XfwmEvent *event, gpointer data)
+                               passdata->button == AnyButton ||
+                               passdata->button == event->button.button);
+     }
+-    else if ((event->meta.xevent->type == UnmapNotify) && (event->meta.window == c->window))
++    else if (clientIsWindowGoneEvent (c, event))
+     {
+         resizing = FALSE;
+         status = EVENT_FILTER_CONTINUE;
